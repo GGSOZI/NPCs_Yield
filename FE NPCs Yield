@@ -25,7 +25,7 @@ local function hex(c)
 end
 local DEFAULTS = { defaultSelection = true, claimOwnership = true, selHighlight = true, suggestions = true, animations = true, autoRefresh = true,
 	scale = (UIS.TouchEnabled and not UIS.KeyboardEnabled) and 0.9 or 1, prefix = "/", prefixVer = 3, slashKey = true, stayOpen = false,
-	guiX = -1, lockVertical = true, showOwnership = false, notifs = true, guiAlpha = 0, theme = {}, binds = {}, aliases = {}, presets = {}, autoExecute = true }
+	guiX = -1, lockVertical = true, showOwnership = false, notifs = true, guiAlpha = 0, theme = {}, binds = {}, aliases = {}, presets = {}, autoExecute = true, detectParts = true }
 local Settings = {}
 local SETTINGS_FILE = "NPCAdmin_settings.json"
 for k, v in DEFAULTS do Settings[k] = v end
@@ -117,12 +117,12 @@ local Selected = {}
 local activeSet = {}
 local States = setmetatable({}, { __mode = "k" })
 local npcEvent = Instance.new("BindableEvent")
+local partQ, partN = {}, 0
 local selEvent = Instance.new("BindableEvent")
 local hlFolder = Instance.new("Folder"); hlFolder.Name = "NPCAdmin_Highlights"; hlFolder.Parent = Workspace
 local function findRoot(m)
 	if m:IsA("BasePart") then return m end
-	return m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("UpperTorso") or m:FindFirstChild("Torso") or m.PrimaryPart
-		or m:FindFirstChild("Head") or m:FindFirstChildWhichIsA("BasePart", true)
+	return m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("UpperTorso") or m:FindFirstChild("Torso") or m.PrimaryPart or m:FindFirstChild("Head") or m:FindFirstChildWhichIsA("BasePart", true)
 end
 local function getRoot(m) return findRoot(m) end
 local function getHum(m) return m:FindFirstChildOfClass("Humanoid") end
@@ -154,12 +154,11 @@ local function makeHL(npc, fill, outline, ft)
 	h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; h.Parent = hlFolder
 	return h
 end
-local looseCount, MAX_LOOSE = 0, 300
 local function unregister(model)
 	local info = NPCs[model]
 	if not info then return end
+	if info.part then partN = partN - 1 end
 	NPCs[model] = nil; Selected[model] = nil; activeSet[model] = nil
-	if info.loose then looseCount = looseCount - 1 end
 	for _, c in info.conns do c:Disconnect() end
 	local st = States[model]
 	if st then
@@ -172,76 +171,110 @@ local function unregister(model)
 end
 local function register(hum)
 	local model = hum.Parent
-	if not model or not model:IsA("Model") then return end
-	if NPCs[model] and NPCs[model].loose then unregister(model) end
-	if NPCs[model] or Pending[model] then return end
+	if not model or not model:IsA("Model") or NPCs[model] or Pending[model] then return end
 	if Players:GetPlayerFromCharacter(model) then return end
 	Pending[model] = true
 	task.spawn(function()
 		if not findRoot(model) then
 			local t = os.clock()
-			repeat task.wait(0.2) until not alive or findRoot(model) or os.clock() - t > 2 or not model.Parent
+			repeat task.wait(0.2) until not alive or findRoot(model) or os.clock() - t > 6 or not model.Parent
 		end
 		Pending[model] = nil
 		if not alive or NPCs[model] or not model:IsDescendantOf(Workspace) or hum.Parent ~= model or not findRoot(model) then return end
 		local info = { model = model, conns = {} }
 		NPCs[model] = info
-		for other, data in NPCs do
-			if data.loose and other:IsDescendantOf(model) then unregister(other) end
-		end
-		info.conns[1] = model.AncestryChanged:Connect(function() if not model:IsDescendantOf(Workspace) then unregister(model) end end)
-		info.conns[2] = hum.AncestryChanged:Connect(function() if hum.Parent ~= model then unregister(model) end end)
+		info.conns[1] = model.AncestryChanged:Connect(function() task.delay(1.5, function() if NPCs[model] and not model:IsDescendantOf(Workspace) then unregister(model) end end) end)
+		info.conns[2] = hum.AncestryChanged:Connect(function() task.delay(1.5, function() if NPCs[model] and hum.Parent ~= model then unregister(model) end end) end)
 		S(model)
 		npcEvent:Fire()
 	end)
 end
-local function addLoose(part, mixed)
-	if not alive or looseCount >= MAX_LOOSE then return end
-	if not part:IsA("BasePart") or part:IsA("Terrain") or part.Anchored or not part:IsDescendantOf(Workspace) then return end
-	local camera = Workspace.CurrentCamera
-	if camera and part:IsDescendantOf(camera) then return end
-	local a = part
-	while a and a ~= Workspace do
-		if NPCs[a] or a:IsA("Tool") or a:IsA("Accessory") or a:FindFirstChildOfClass("Humanoid") then return end
-		a = a.Parent
-	end
-	local base = part.AssemblyRootPart
-	local owner = base and base:FindFirstAncestorOfClass("Model")
-	if owner and Players:GetPlayerFromCharacter(owner) then return end
-	local target, group = part, part.Parent
-	if group:IsA("Model") and not (mixed and mixed[group]) then
-		local whole = true
-		for _, d in group:GetDescendants() do
-			if d:IsA("Humanoid") or (d:IsA("BasePart") and d.Anchored) then whole = false; break end
+local function partUnit(d, cache)
+	if d:IsA("Terrain") or d.Anchored or d.Size.Magnitude < 1.2 or not d:IsDescendantOf(Workspace) then return nil end
+	local unit, first, cur = d, true, d.Parent
+	while cur and cur ~= Workspace do
+		if cur:IsA("Model") then
+			if cur:FindFirstChildOfClass("Humanoid") or Players:GetPlayerFromCharacter(cur) then return nil end
+			if first then
+				first = false
+				local v = cache and cache[cur]
+				if v == nil then
+					local total, free = 0, 0
+					for _, p in cur:GetDescendants() do
+						if p:IsA("BasePart") then
+							total = total + 1
+							if not p.Anchored then free = free + 1 end
+						end
+						if total > 400 then break end
+					end
+					v = total <= 400 and free * 2 >= total
+					if cache then cache[cur] = v end
+				end
+				if v then unit = cur end
+			end
 		end
-		if whole then target = group elseif mixed then mixed[group] = true end
+		cur = cur.Parent
 	end
-	local info = { model = target, conns = {}, loose = true }
-	NPCs[target] = info
-	looseCount = looseCount + 1
-	info.conns[1] = target.AncestryChanged:Connect(function() if not target:IsDescendantOf(Workspace) then unregister(target) end end)
-	S(target)
+	return unit
+end
+local function registerPart(unit)
+	if NPCs[unit] or partN >= 250 or not Settings.detectParts then return end
+	partN = partN + 1
+	local info = { model = unit, conns = {}, part = true }
+	NPCs[unit] = info
+	info.conns[1] = unit.AncestryChanged:Connect(function()
+		task.delay(1.5, function() if NPCs[unit] and not unit:IsDescendantOf(Workspace) then unregister(unit) end end)
+	end)
+	if unit:IsA("BasePart") then
+		info.conns[2] = unit:GetPropertyChangedSignal("Anchored"):Connect(function() if unit.Anchored then unregister(unit) end end)
+	end
+	S(unit)
 	npcEvent:Fire()
 end
 local function scan()
 	for m in NPCs do if not m:IsDescendantOf(Workspace) then unregister(m) end end
-	local n = 0
+	local n, cache, detect = 0, {}, Settings.detectParts
 	for _, d in Workspace:GetDescendants() do
-		if d:IsA("Humanoid") then register(d) end
+		if d:IsA("Humanoid") then
+			register(d)
+		elseif detect and d:IsA("BasePart") and not d.Anchored then
+			local u = partUnit(d, cache)
+			if u then registerPart(u) end
+		end
 		n = n + 1
 		if n % 1500 == 0 then task.wait() end
-	end
-	local mixed = {}
-	for i, d in Workspace:GetDescendants() do
-		if d:IsA("BasePart") then addLoose(d, mixed) end
-		if i % 1500 == 0 then task.wait() end
 	end
 end
 track(Workspace.DescendantAdded:Connect(function(d)
 	if d:IsA("Humanoid") then register(d)
-	elseif d:IsA("BasePart") then task.delay(1, addLoose, d) end
+	elseif Settings.detectParts and d:IsA("BasePart") and not d.Anchored and #partQ < 3000 then partQ[#partQ + 1] = d end
 end))
-local function countNPCs() local n = 0; for _ in NPCs do n = n + 1 end return n end
+task.spawn(function()
+	local cache = {}
+	while alive do
+		task.wait(0.5)
+		if Settings.detectParts and #partQ > 0 then
+			table.clear(cache)
+			local n = 0
+			while #partQ > 0 and n < 150 do
+				local d = table.remove(partQ)
+				n = n + 1
+				if d.Parent and not d.Anchored and not NPCs[d] then
+					local u = partUnit(d, cache)
+					if u then registerPart(u) end
+				end
+			end
+		end
+	end
+end)
+task.spawn(function()
+	while alive do
+		task.wait(12)
+		if alive then pcall(scan) end
+	end
+end)
+local function countNPCs() local n = 0; for _, i in NPCs do if not i.part then n = n + 1 end end return n end
+local function countParts() return partN end
 local function updateSelHL(npc)
 	local st = States[npc]
 	if not st then return end
@@ -306,24 +339,29 @@ local function nearestOf(list)
 	return best
 end
 local function resolveTargets(tokens, cmd)
-	if countNPCs() == 0 then return nil, nil, "No NPCs detected in Workspace (try Refresh)." end
-	local pool, set = {}, {}
-	for m in NPCs do
-		local st = States[m]
-		if cmd.allowLocked or not (st and st.locked) then pool[#pool + 1] = m; set[m] = true end
+	local wantParts = false
+	local last = tokens[#tokens] and tokens[#tokens]:lower()
+	if last == "parts" or last == "part" or last == "unanchored" then
+		wantParts = true
+		tokens = { table.unpack(tokens, 1, #tokens - 1) }
 	end
-	if #pool == 0 then return nil, nil, "All NPCs are locked (use Unlock)." end
+	if not wantParts and countNPCs() == 0 then return nil, nil, "No NPCs detected in Workspace (try Refresh). For loose parts put 'parts' after the target, e.g. bring all parts." end
+	local pool, set = {}, {}
+	for m, info in NPCs do
+		if (info.part == true) == wantParts then
+			local st = States[m]
+			if cmd.allowLocked or not (st and st.locked) then pool[#pool + 1] = m; set[m] = true end
+		end
+	end
+	if #pool == 0 then
+		if wantParts then return nil, nil, "No unanchored parts detected (turn on Detect Unanchored Parts in Settings, then Refresh)." end
+		return nil, nil, "All NPCs are locked (use Unlock)."
+	end
 	local function selected()
 		local t = {}
 		for m in Selected do if set[m] then t[#t + 1] = m end end
 		return t
 	end
-	local joined = table.concat(tokens, " "):lower()
-	local real, loose = {}, {}
-	for _, m in pool do
-		if NPCs[m].loose then loose[#loose + 1] = m else real[#real + 1] = m end
-	end
-	local main = #real > 0 and real or pool
 	if #tokens == 0 then
 		local empty = cmd.empty
 		if empty == "selected" or (empty == nil and Settings.defaultSelection) then
@@ -331,20 +369,17 @@ local function resolveTargets(tokens, cmd)
 			if #t > 0 then return t, string.format("Using %d selected NPC(s).", #t) end
 			if empty == "selected" then return nil, nil, "No NPCs selected." end
 		end
-		return { nearestOf(main) }, "Nearest NPC: " .. nearestOf(main).Name
+		return { nearestOf(pool) }, "Nearest NPC: " .. nearestOf(pool).Name
 	end
-	if joined == "all" then return main end
-	if joined == "parts" then
-		if #loose == 0 then return nil, nil, "No unanchored parts detected." end
-		return loose
-	end
+	local joined = table.concat(tokens, " "):lower()
+	if joined == "all" then return pool end
 	if joined == "selected" or joined == "sel" then
 		local t = selected()
 		if #t == 0 then return nil, nil, "No NPCs selected." end
 		return t
 	end
-	if joined == "nearest" or joined == "near" then return { nearestOf(main) } end
-	if joined == "random" then return { main[math.random(1, #main)] } end
+	if joined == "nearest" or joined == "near" then return { nearestOf(pool) } end
+	if joined == "random" then return { pool[math.random(1, #pool)] } end
 	local wantAll = false
 	local nameTokens = tokens
 	if #tokens > 1 and tokens[#tokens]:lower() == "all" then
@@ -523,9 +558,7 @@ local function partsOf(npc)
 end
 local function setTrans(npc, v)
 	local st = S(npc); st.orig.trans = st.orig.trans or {}
-	local all = npc:GetDescendants()
-	all[#all + 1] = npc
-	for _, d in all do
+	for _, d in npc:GetDescendants() do
 		if d:IsA("BasePart") or d:IsA("Decal") then
 			if st.orig.trans[d] == nil then st.orig.trans[d] = d.Transparency end
 			d.Transparency = (d.Name == "HumanoidRootPart") and 1 or v
@@ -602,6 +635,7 @@ reg{ cat = "Basic", name = "Help", alias = "Help", desc = "How to use the panel:
 	ctx.out("Prefix " .. p .. " : " .. p .. "kill runs a command. No target = nearest NPC (or your selected NPCs). All = every NPC. 'Name All' = every NPC matching Name.")
 	ctx.out("Me: add 'me' to use an NPC command on yourself, e.g. " .. p .. "kill me, " .. p .. "fling me, " .. p .. "headthrow me. Self commands like " .. p .. "fly default to you.")
 	ctx.out("Loops: LoopBring, LoopKill, LoopFling ... or Loop [seconds] (command). UnLoopBring / Unloop (cmd) / BreakLoops end them.")
+	ctx.out("Unanchored parts: put 'parts' after the target, e.g. " .. p .. "bring all parts, " .. p .. "bring nearest parts.")
 	ctx.out("Stop = turns off EVERY loop, NPC mode and toggle at once. Support = copies the Discord link.")
 	ctx.out("Tab = accept autocomplete, Up/Down = history. See the Information tab for details.")
 end }
@@ -615,7 +649,7 @@ reg{ cat = "Basic", name = "Commands", alias = "Cmds", desc = "Open the command 
 reg{ cat = "Basic", name = "Refresh", alias = "Ref", desc = "Rescan Workspace for NPCs", target = "none", run = function(_, ctx) scan(); task.wait(0.3); ctx.out(countNPCs() .. " NPC(s) detected.") end }
 reg{ cat = "Basic", name = "Select", alias = "Sel", desc = "Add NPC(s) to the selection", empty = "nearest", allowLocked = true, run = function(npc) setSelected(npc, true) end }
 reg{ cat = "Basic", name = "Deselect", alias = "Desel", desc = "Remove NPC(s) from selection (none = all selected)", empty = "selected", allowLocked = true, run = function(npc) setSelected(npc, false) end }
-reg{ cat = "Basic", name = "SelectAll", alias = "SelAll", desc = "Select every NPC", target = "none", run = function() for m, data in NPCs do if not data.loose then setSelected(m, true) end end end }
+reg{ cat = "Basic", name = "SelectAll", alias = "SelAll", desc = "Select every NPC", target = "none", run = function() for m in NPCs do setSelected(m, true) end end }
 reg{ cat = "Basic", name = "Nearest", alias = "Near", desc = "Select only the nearest NPC", target = "none", run = function(_, ctx)
 	for m in Selected do setSelected(m, false) end
 	local list = {}
@@ -919,15 +953,6 @@ reg{ cat = "Utility", name = "HighlightAll", alias = "HLAll", desc = "Highlight 
 end }
 reg{ cat = "Utility", name = "ClearHighlights", alias = "ClearHL", desc = "Remove all highlights", target = "none", run = function()
 	for m in NPCs do local st = S(m); if st.hl then st.hl:Destroy(); st.hl = nil end end
-end }
-reg{ cat = "Utility", name = "ShowOwnership", alias = "ShowOwn", desc = "Show network ownership (green = yours, red = not). on/off, or toggle", target = "none", args = { { n = "State", t = "bool", opt = true } }, run = function(a, ctx)
-	local state = a.State
-	if state == nil then state = not Settings.showOwnership end
-	Settings.showOwnership = state
-	saveSettings()
-	if UI.ownBox then UI.ownBox.BackgroundTransparency = state and 0 or 1 end
-	UI.setOwnership(state)
-	ctx.out("Show ownership " .. (state and "on." or "off."))
 end }
 reg{ cat = "Utility", name = "GetDistance", alias = "Dist", desc = "Show distance to you", empty = "nearest", allowLocked = true, run = function(npc, _, ctx) ctx.out(string.format("%s: %s studs", npc.Name, fmt1(distTo(npc)))) end }
 reg{ cat = "Utility", name = "GetHealth", alias = "HP", desc = "Show health", empty = "nearest", allowLocked = true, run = function(npc, _, ctx) local h = H(npc); ctx.out(string.format("%s: %.0f / %.0f", npc.Name, h.Health, h.MaxHealth)) end }
@@ -2906,8 +2931,8 @@ local function parseArgs(cmd, tokens)
 			local l = last and last:lower()
 			if l == "on" or l == "true" or l == "1" or l == "yes" then a[sp.n] = true
 			elseif l == "off" or l == "false" or l == "0" or l == "no" then a[sp.n] = false
-			elseif l or not sp.opt then return usage(sp.n .. " must be on/off.") end
-			if l then pop(1) end
+			else return usage(sp.n .. " must be on/off.") end
+			pop(1)
 		elseif t == "color" then
 			if #tokens >= 3 and tonumber(tokens[#tokens - 2]) and tonumber(tokens[#tokens - 1]) and tonumber(last) then
 				local function c(v) return math.clamp(math.floor(tonumber(v)), 0, 255) end
@@ -3826,7 +3851,6 @@ do
 	local function mouseNPC()
 		local mouse = LP:GetMouse()
 		local t = mouse.Target
-		if t and NPCs[t] then return t, mouse end
 		local model = t and t:FindFirstAncestorOfClass("Model")
 		while model and not NPCs[model] do
 			local par = model.Parent
@@ -4009,6 +4033,130 @@ do
 		ctx.out(string.format("Spawned %d NPC copy(ies) of your character (only you can see them)", made))
 	end }
 end
+do
+	local function report(ctx, lines)
+		local clip = setclipboard or toclipboard or set_clipboard
+		for i = 1, math.min(#lines, 8) do ctx.out(lines[i]) end
+		if #lines > 8 then ctx.out("... " .. (#lines - 8) .. " more" .. (clip and " (full list copied)" or "")) end
+		if clip and #lines > 0 then pcall(clip, table.concat(lines, "\n")) end
+	end
+	local function heldTool()
+		local ch = LP.Character
+		local t = ch and ch:FindFirstChildOfClass("Tool")
+		if t then return t end
+		local bp = LP:FindFirstChildOfClass("Backpack")
+		t = bp and bp:FindFirstChildOfClass("Tool")
+		if t then return t end
+		error("Hold a tool first", 0)
+	end
+	local function handOf(npc) return npc:FindFirstChild("RightHand") or npc:FindFirstChild("Right Arm") or findRoot(npc) end
+
+	reg{ cat = "Basic", name = "Scan", alias = "Scan", aka = { "ScanAll" }, desc = "Rescan the whole Workspace and list every NPC and how many unanchored parts were found (full list is copied)", target = "none", run = function(_, ctx)
+		scan()
+		local lines = {}
+		for m, info in NPCs do if not info.part then lines[#lines + 1] = describe(m) end end
+		table.sort(lines)
+		ctx.out(string.format("Scan done: %d NPC(s), %d unanchored part(s)", countNPCs(), countParts()))
+		report(ctx, lines)
+		UI.refreshList()
+	end }
+	reg{ cat = "Utility", name = "UnanchoredParts", alias = "UnanchoredParts", aka = { "Parts" }, desc = "Detect loose unanchored parts on/off. Use them by putting 'parts' after the target, e.g. bring all parts", target = "none", args = { { n = "State", t = "bool" } }, run = function(a, ctx)
+		Settings.detectParts = a.State
+		saveSettings()
+		if a.State then scan() else for m, info in NPCs do if info.part then unregister(m) end end end
+		UI.refreshList()
+		ctx.out(string.format("Unanchored parts: %s (%d tracked)", a.State and "on" or "off", countParts()))
+	end }
+	reg{ cat = "Utility", name = "UnShowOwn", alias = "UnShowOwn", aka = { "UnShowOwner", "HideOwn" }, desc = "Turn the ownership display off (saved in Settings too)", target = "none", run = function(_, ctx)
+		Settings.showOwnership = false
+		saveSettings()
+		if UI.setOwnership then UI.setOwnership(false) end
+		ctx.out("Ownership display off")
+	end }
+
+	reg{ cat = "Tools", name = "GiveTool", alias = "GiveTool", npcDefault = true, desc = "Hand the tool you hold to the nearest NPC (or a target). It is dropped and kept on the NPC's hand, so other players see it too. The NPC cannot use it, and the game must let you drop tools. UnGiveTool takes it back", run = function(npc, _, ctx)
+		local tool = heldTool()
+		local handle = tool:FindFirstChild("Handle") or error("This tool has no Handle", 0)
+		local st = S(npc)
+		if st.given then error(npc.Name .. " already has your tool (UnGiveTool first)", 0) end
+		tool.Parent = Workspace
+		task.wait(0.3)
+		if tool.Parent ~= Workspace then error("The game did not let you drop this tool. Use CGiveTool instead (client only)", 0) end
+		st.given = tool
+		handle.Anchored = false
+		handle.CanCollide = false
+		local c
+		c = RunService.Heartbeat:Connect(function()
+			local hand = handOf(npc)
+			if not (alive and npc.Parent and tool.Parent == Workspace and hand and handle.Parent) then
+				c:Disconnect()
+				if st.conns.givetool == c then st.conns.givetool = nil end
+				return
+			end
+			handle.CFrame = hand.CFrame * CFrame.new(0, -1, 0) * CFrame.Angles(math.rad(-90), 0, 0) * tool.Grip:Inverse()
+			handle.AssemblyLinearVelocity = Vector3.zero
+			handle.AssemblyAngularVelocity = Vector3.zero
+		end)
+		st.conns.givetool = c
+		ctx.out("Gave " .. tool.Name .. " to " .. npc.Name)
+	end }
+	reg{ cat = "Tools", name = "CGiveTool", alias = "CGiveTool", npcDefault = true, desc = "Client side: put a copy of the tool you hold into the nearest NPC's hand. Only you see it", run = function(npc, _, ctx)
+		local tool = heldTool()
+		local was = tool.Archivable
+		tool.Archivable = true
+		local copy = tool:Clone()
+		tool.Archivable = was
+		if not copy then error("This tool cannot be cloned", 0) end
+		local hum = getHum(npc)
+		copy.Parent = npc
+		if hum then pcall(function() hum:EquipTool(copy) end) end
+		local st = S(npc)
+		st.cgiven = st.cgiven or {}
+		st.cgiven[#st.cgiven + 1] = copy
+		ctx.out("Gave a client-side copy of " .. tool.Name .. " to " .. npc.Name)
+	end }
+	local function takeBack(npc)
+		local st = States[npc]
+		if not st then return 0 end
+		local got = 0
+		if st.conns.givetool then st.conns.givetool:Disconnect(); st.conns.givetool = nil end
+		if st.given then
+			local tool, h = st.given, LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+			st.given = nil
+			if tool.Parent and h then pcall(function() h:EquipTool(tool) end) end
+			if tool.Parent ~= LP.Character then pcall(function() tool.Parent = LP:FindFirstChildOfClass("Backpack") end) end
+			got = got + 1
+		end
+		for _, c in st.cgiven or {} do pcall(function() c:Destroy() end); got = got + 1 end
+		st.cgiven = nil
+		return got
+	end
+	reg{ cat = "Tools", name = "UnGiveTool", alias = "UnGiveTool", aka = { "TakeTool" }, desc = "Take your tool back from an NPC and remove client-side copies. No target = every NPC that has one", target = "none", args = { str("Target", true) }, run = function(a, ctx)
+		local total = 0
+		if a.Target then
+			local m = resolveActor(a.Target)
+			if not m then error("No NPC matches '" .. a.Target .. "'", 0) end
+			total = takeBack(m)
+		else
+			for m in NPCs do total = total + takeBack(m) end
+		end
+		if total == 0 then error("No NPC has your tool", 0) end
+		ctx.out("Took back " .. total .. " tool(s)")
+	end }
+	reg{ cat = "Tools", name = "DupeTool", alias = "DupeTool", desc = "Copy the tool you hold into your backpack: DupeTool [count]. This is a client-side copy (only you can use it; the server and other players do not see it)", target = "none", args = { num("Count", 1, 50, true, 1) }, run = function(a, ctx)
+		local tool = heldTool()
+		local bp = LP:FindFirstChildOfClass("Backpack") or error("No backpack", 0)
+		local was = tool.Archivable
+		tool.Archivable = true
+		local made = 0
+		for _ = 1, a.Count do
+			local c = tool:Clone()
+			if c then c.Parent = bp; made = made + 1 end
+		end
+		tool.Archivable = was
+		ctx.out("Copied " .. tool.Name .. " x" .. made .. " into your backpack (client side)")
+	end }
+end
 local function buildGui()
 local VERSION = "1.0"
 local IsOnMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
@@ -4039,7 +4187,11 @@ local Scale = new("UIScale", { Name = randomString() })
 local Holder = new("Frame", { Name = randomString(), Active = true, BackgroundColor3 = S2, BorderSizePixel = 0,
 	Position = UDim2.new(1, -250, 1, -220), Size = UDim2.new(0, 250, 0, 220), ZIndex = 10 }, ScaledHolder)
 local Title = new("TextLabel", { Name = "Title", Active = true, BackgroundColor3 = S1, BorderSizePixel = 0, Size = UDim2.new(0, 250, 0, 20),
-	Font = Enum.Font.SourceSans, TextSize = 18, Text = "FE NPCs Yield 1.1", TextColor3 = WHITE, ZIndex = 10 }, Holder)
+	Font = Enum.Font.SourceSans, TextSize = 18, Text = "FE NPC's Yield", TextColor3 = WHITE, ZIndex = 10 }, Holder)
+do
+	local emoji = ({ ["01 01"] = "🎆", ["02 14"] = "💝", ["03 17"] = "☘️", ["10 31"] = "🎃", ["12 25"] = "🎄" })[os.date("%m %d")]
+	if emoji then Title.Text = ("%s %s %s"):format(emoji, Title.Text, emoji) end
+end
 local Dark = new("Frame", { Name = "Dark", Active = true, BackgroundColor3 = S1, BorderSizePixel = 0, Position = UDim2.new(0, 0, 0, 45), Size = UDim2.new(0, 250, 0, 175), ZIndex = 10 }, Holder)
 local Cmdbar = new("TextBox", { Name = "Cmdbar", BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 5, 0, 20), Size = UDim2.new(0, 240, 0, 25),
 	Font = Enum.Font.SourceSans, TextSize = 18, TextXAlignment = LEFT, TextColor3 = WHITE, PlaceholderColor3 = WHITE, Text = "", ZIndex = 10,
@@ -4055,7 +4207,7 @@ local Example = new("TextButton", { Name = "Example", BackgroundTransparency = 1
 	Font = Enum.Font.SourceSans, TextSize = 18, Text = "Example", TextColor3 = WHITE, TextXAlignment = LEFT, ZIndex = 10 }, Holder)
 local Settings_F = new("Frame", { Name = "Settings", Active = true, BackgroundColor3 = S1, BorderSizePixel = 0, Position = UDim2.new(0, 0, 0, 220), Size = UDim2.new(0, 250, 0, 175), ZIndex = 10 }, Holder)
 local SettingsHolder = new("ScrollingFrame", { Name = "Holder", BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.new(1, 0, 1, 0), ScrollBarImageColor3 = S3,
-	BottomImage = "rbxasset://textures/ui/Scroll/scroll-middle.png", CanvasSize = UDim2.new(0, 0, 0, 435), MidImage = "rbxasset://textures/ui/Scroll/scroll-middle.png",
+	BottomImage = "rbxasset://textures/ui/Scroll/scroll-middle.png", CanvasSize = UDim2.new(0, 0, 0, 460), MidImage = "rbxasset://textures/ui/Scroll/scroll-middle.png",
 	ScrollBarThickness = 8, TopImage = "rbxasset://textures/ui/Scroll/scroll-middle.png", VerticalScrollBarInset = Enum.ScrollBarInset.Always, ZIndex = 10 }, Settings_F)
 local function settingsRow(name, text, y)
 	return new("TextLabel", { Name = name, BackgroundColor3 = S2, BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.new(0, 5, 0, y), Size = UDim2.new(1, -10, 0, 20),
@@ -4091,20 +4243,21 @@ local PrefixBox = settingsBox(PrefixRow, 20, Settings.prefix)
 settingsToggle("StayOpen", "Keep Menu Open", 30, "stayOpen")
 settingsToggle("DefaultSel", "Use Selected NPCs As Default", 55, "defaultSelection")
 settingsToggle("Ownership", "Claim Network Ownership", 80, "claimOwnership")
-UI.ownBox = settingsToggle("ShowOwn", "Show Ownership (green/red)", 105, "showOwnership", function() UI.setOwnership(Settings.showOwnership) end).Button.On
+settingsToggle("ShowOwn", "Show Ownership (green/red)", 105, "showOwnership", function() UI.setOwnership(Settings.showOwnership) end)
 settingsToggle("SelHL", "Highlight Selected NPCs", 130, "selHighlight", function() for m in NPCs do updateSelHL(m) end end)
 settingsToggle("LockV", "GUI Moves Left/Right Only", 155, "lockVertical")
 settingsToggle("AutoExec", "Auto Re-Execute On Rejoin", 230, "autoExecute", function() UI.armAutoExecute(true) end)
+settingsToggle("Parts", "Detect Unanchored Parts", 255, "detectParts", function() if Settings.detectParts then task.spawn(scan) else for m, info in NPCs do if info.part then unregister(m) end end end UI.refreshList() end)
 settingsToggle("Notifs", "Popup Notifications", 180, "notifs", function() UI.muted = not Settings.notifs end)
-local ScaleRow = settingsRow("GuiScale", "GUI Scale (0.4 - 2)", 255)
+local ScaleRow = settingsRow("GuiScale", "GUI Scale (0.4 - 2)", 280)
 local ScaleBox = settingsBox(ScaleRow, 40, tostring(Settings.scale))
 local NPCWin, openWindow
 local function noop() end
-makeSettingsButton("NPC Browser", ASSET.npcs, 280, function() UI.showTab("NPCs") end)
-makeSettingsButton("Clear Highlights", ASSET.clear, 310, function() for m in NPCs do local st = S(m); if st.hl then st.hl:Destroy(); st.hl = nil end end end)
-makeSettingsButton("Rescan NPCs", ASSET.rescan, 340, function() task.spawn(function() scan(); task.wait(0.3); UI.refreshList() end) end)
-makeSettingsButton("Edit Theme", ASSET.clear, 370, function() if UI.openTheme then UI.openTheme() end end)
-makeSettingsButton("Edit Keybinds", ASSET.settings, 400, function() if UI.openBinds then UI.openBinds() end end)
+makeSettingsButton("NPC Browser", ASSET.npcs, 305, function() UI.showTab("NPCs") end)
+makeSettingsButton("Clear Highlights", ASSET.clear, 335, function() for m in NPCs do local st = S(m); if st.hl then st.hl:Destroy(); st.hl = nil end end end)
+makeSettingsButton("Rescan NPCs", ASSET.rescan, 365, function() task.spawn(function() scan(); task.wait(0.3); UI.refreshList() end) end)
+makeSettingsButton("Edit Theme", ASSET.clear, 395, function() if UI.openTheme then UI.openTheme() end end)
+makeSettingsButton("Edit Keybinds", ASSET.settings, 425, function() if UI.openBinds then UI.openBinds() end end)
 local Notification = new("Frame", { Name = randomString(), BackgroundColor3 = S1, BorderSizePixel = 0, Position = UDim2.new(1, -500, 1, 20), Size = UDim2.new(0, 250, 0, 100), ZIndex = 10 }, ScaledHolder)
 local Title_2 = new("TextLabel", { Name = "Title", BackgroundColor3 = S2, BorderSizePixel = 0, Size = UDim2.new(0, 250, 0, 20), Font = Enum.Font.SourceSans, TextSize = 14,
 	Text = "Notification Title", TextColor3 = WHITE, ZIndex = 10 }, Notification)
@@ -5234,54 +5387,48 @@ do
 		{ "Overview", [=[NPC Admin runs on your client and controls every Humanoid model in Workspace that is not a player (an NPC). Press the prefix key (default /) or tap the command bar, type a command and press Enter. <b>/command</b> runs a command on the nearest NPC (or your selected NPCs). Add <b>me</b> to use any NPC command on yourself (/kill me, /fling me, /headthrow me), <b>all</b> or a name to target others. Self commands like /fly, /noclip and /speed default to you. <b>/stop</b> turns every loop, mode and toggle off at once; <b>/loopbring</b>, <b>/loopkill</b>... repeat a command nonstop.
 The list filters as you type. Tab inserts the top suggestion, Up/Down browse history. After a command and a space, NPC names and keywords appear in the list; click one to insert it. Hover a command to read its description.
 The gear opens Settings (prefix, keep menu open, targeting, GUI scale, NPC Browser, Edit Theme, Edit Keybinds). The book icon opens this reference. Format: <b>Command [Target] (Arguments)</b>. (...) is required, [...] is optional.]=] },
-		{ "Targeting", [=[//Unanchored Parts
-Unanchored parts and models with no Humanoid are detected too (up to 300). Target them with Parts, by name, or in the NPC Browser. Health and walk commands need a Humanoid.
-
-No target: the nearest NPC to you. If NPCs are selected in the NPC Browser and "Use Selected NPCs As Default" is on, those are used instead.
-All: every NPC (unanchored parts only if there are no NPCs).
-Selected: the NPCs you selected.
-Nearest, Random: one NPC.
-Name: partial, case-insensitive (zom matches Zombie). Exact > prefix > contains, then closest to you.
-Name All: every NPC whose name contains Name.
-If several NPCs match a name, the nearest best match is used and the notification says which one was picked.
-Names with spaces: use quotes, e.g. Kill "Bad Guy".
-No match = a clear error and nothing runs. Locked NPCs are skipped until you Unlock them.]=] },
-		{ "Arguments", [=[Arguments go after the target: ]=] .. code("CSize Zombie 2") .. [=[ (target Zombie, multiplier 2). The parser reads arguments from the end, so what is left over is the target.
-(Speed), (Power), (Amount), (Multiplier): numbers, range-checked.
-(0-1): Trans.
-(X, Y, Z): three numbers, or me / here for your position.
-(Color): name, #hex, or R G B.
-(Material): Enum.Material name or prefix (neon, wood...).
-(Animation ID): number, or reset.
-(Asset ID): whole number.
-(Target)/(NPC Name): player or NPC name (partial).]=] },
-		{ "Advanced Commands", [=[Fling: launches the NPC away from you with spin using fast velocity updates. Needs network ownership to affect other players' view.
-Knockback (Force): one short push away from you; ~100-500 is gentle, thousands is a launch.
-CAnim: disables the NPC's Animate script locally and loops your animation (R6/R15 animations must match the rig). "CAnim reset" restores it.
-Chase: walks to the target (set with Target) or to you. Attack = Chase + uses a held Tool when close.
-Guard: stays at the spot where you ran it, chases hostile characters within DetectionRange, then walks back.
-Patrol (X,Y,Z): walks back and forth between its current spot and the position.
-DetectionRange (Amount): studs, used by Guard, Aggressive, Passive, Neutral (default 40).
-Aggressive / Passive / Neutral: attack, flee, or retaliate for 20s after being damaged. SetTeam: players on the same Team are never attacked.
-CopyBehavior (NPC Name): copies mode, range, target, team, speed and jump from another NPC.
-SetPos (X,Y,Z): moves without rotating. SetRot (X,Y,Z): degrees, keeps position. Reset: restores originals.]=] },
-		{ "Client vs Server", [=[This script runs on your client, so there are limits:
-Local only (only you see it): health, WalkSpeed/JumpPower, color, material, size, name, transparency, anchoring, collision, animations, accessories, clothing, Clone/Delete, gravity.
-Can replicate when you own the NPC's physics (the panel raises your simulation radius automatically; the NPC must be near you and not locked to the server): TP/Bring/SetPos/SetRot/Fling/Knockback and walking (AI modes). Many games prevent this.
-AIOff only disables scripts you can see; a server Script that drives an NPC cannot be stopped from a client.
-True global changes (kill/delete for everyone, permanent AI, spawning) need server-side code with a RemoteEvent and permission checks. This script does not include that.
-AddAccessory/SetClothing need an executor with GetObjects.]=] },
+		{ "Unanchored Parts", [=[Loose parts that are not anchored (dropped items, props, models made only of unanchored parts) are detected too, even when they have no Humanoid. They are never part of All, Nearest or the default target, so they never get in the way of normal NPC commands.
+• Put <b>parts</b> at the end of the target: <b>/bring parts</b> (nearest part), <b>/bring nearest parts</b>, <b>/bring all parts</b>, <b>/bring crate parts</b> (parts named crate), <b>/bring selected parts</b>.
+• Commands that need a Humanoid (kill, heal, ...) tell you so when used on a part. Bring, Teleport, Fling, Freeze, Delete and the other physical ones work.
+• Parts show as [Part] in the NPC Browser. At most 250 are tracked. Turn this on or off in Settings (Detect Unanchored Parts) or with /unanchoredparts on|off.]=] },
+		{ "Targeting", [=[• <b>No target</b>: the nearest NPC to you. If NPCs are selected in the NPC Browser and "Use Selected NPCs As Default" is on, those are used instead.
+• <b>All</b>: every valid NPC.  • <b>Selected</b>: the NPCs you selected.  • <b>Nearest</b>, <b>Random</b>: one NPC.
+• <b>Name</b>: partial, case-insensitive (zom matches Zombie). Exact > prefix > contains, then closest to you.
+• <b>Name All</b>: every NPC whose name contains Name.
+• If several NPCs match a name, the nearest best match is used and the notification says which one was picked.
+• Names with spaces: use quotes, e.g. Kill "Bad Guy".
+• No match = a clear error and nothing runs. Locked NPCs are skipped until you Unlock them.]=] },
+		{ "Arguments", [=[Arguments go <b>after</b> the target: ]=] .. code("CSize Zombie 2") .. [=[ (target Zombie, multiplier 2). The parser reads arguments from the end, so what is left over is the target.
+• (Speed), (Power), (Amount), (Multiplier): numbers, range-checked.   • (0-1): Trans.
+• (X, Y, Z): three numbers, or <b>me</b> / <b>here</b> for your position.   • (Color): name, #hex, or R G B.
+• (Material): Enum.Material name or prefix (neon, wood...).   • (Animation ID): number, or <b>reset</b>.
+• (Asset ID): whole number.   • (Target)/(NPC Name): player or NPC name (partial).]=] },
+		{ "Advanced Commands", [=[<b>Fling</b>: launches the NPC away from you with spin using fast velocity updates. Needs network ownership to affect other players' view.
+<b>Knockback (Force)</b>: one short push away from you; ~100-500 is gentle, thousands is a launch.
+<b>CAnim</b>: disables the NPC's Animate script locally and loops your animation (R6/R15 animations must match the rig). "CAnim reset" restores it.
+<b>Chase</b>: walks to the target (set with Target) or to you. <b>Attack</b> = Chase + uses a held Tool when close.
+<b>Guard</b>: stays at the spot where you ran it, chases hostile characters within DetectionRange, then walks back.
+<b>Patrol (X,Y,Z)</b>: walks back and forth between its current spot and the position.
+<b>DetectionRange (Amount)</b>: studs, used by Guard, Aggressive, Passive, Neutral (default 40).
+<b>Aggressive / Passive / Neutral</b>: attack, flee, or retaliate for 20s after being damaged. <b>SetTeam</b>: players on the same Team are never attacked.
+<b>CopyBehavior (NPC Name)</b>: copies mode, range, target, team, speed and jump from another NPC.
+<b>SetPos (X,Y,Z)</b>: moves without rotating. <b>SetRot (X,Y,Z)</b>: degrees, keeps position. <b>Reset</b>: restores originals.]=] },
+		{ "Client vs Server", [=[This script runs on <b>your client</b>, so there are limits:
+• <b>Local only</b> (only you see it): health, WalkSpeed/JumpPower, color, material, size, name, transparency, anchoring, collision, animations, accessories, clothing, Clone/Delete, gravity.
+• <b>Can replicate</b> when you own the NPC's physics (the panel raises your simulation radius automatically; the NPC must be near you and not locked to the server): TP/Bring/SetPos/SetRot/Fling/Knockback and walking (AI modes). Many games prevent this.
+• AIOff only disables scripts you can see; a server Script that drives an NPC cannot be stopped from a client.
+• True global changes (kill/delete for everyone, permanent AI, spawning) need server-side code with a RemoteEvent and permission checks. This script does not include that.
+• AddAccessory/SetClothing need an executor with GetObjects.]=] },
 		{ "Examples", code("Kill") .. "  nearest NPC dies\n" .. code("Kill All") .. "  every NPC\n" .. code("Freeze Zombie") .. "  nearest NPC named like Zombie\n" .. code("Kill Zombie All") .. "  every Zombie\n"
 			.. code("CSpeed 30") .. "   " .. code("CSpeed Guard All 40") .. "\n" .. code("CColor Zombie red") .. "   " .. code("CColor 255 0 0") .. "   " .. code("CMat neon") .. "\n"
 			.. code("CAnim 123456789") .. "   " .. code("TP 0 50 0") .. "   " .. code("Bring All") .. "\n" .. code("Follow Bob") .. "  nearest NPC follows player Bob\n"
 			.. code("Target Zombie Bob") .. "  then  " .. code("Chase Zombie") .. "\n" .. code("Guard Zombie All") .. "   " .. code("Range Zombie All 80") .. "   " .. code("Trans 0.5") },
-		{ "Troubleshooting", [=[NPC missing: it needs a Humanoid or unanchored parts inside Workspace and must not be a player. Use Rescan NPCs in Settings. Streaming may hide far NPCs.
-Invalid argument: the error shows the correct usage; check the order (target first, arguments last).
-Unsupported rig: commands use R6 or R15 parts when present. CSize uses Model:ScaleTo, which needs a normal Model.
-Nothing happens for other players: see Client vs Server. Only you see local changes.
-Highlights: Roblox limits how many Highlight objects render at once; extra ones may not show.
-Locked NPC: Unlock it first.
-Type exitscript (or /exitscript in chat) to remove NPC Admin.]=] },
+		{ "Troubleshooting", [=[• <b>NPC missing</b>: it needs a Humanoid and a root part inside Workspace and must not be a player. Use Rescan NPCs in Settings. Streaming may hide far NPCs.
+• <b>Invalid argument</b>: the error shows the correct usage; check the order (target first, arguments last).
+• <b>Unsupported rig</b>: commands use R6 or R15 parts when present. CSize uses Model:ScaleTo, which needs a normal Model.
+• <b>Nothing happens for other players</b>: see Client vs Server. Only you see local changes.
+• <b>Highlights</b>: Roblox limits how many Highlight objects render at once; extra ones may not show.
+• <b>Locked NPC</b>: Unlock it first.  • Type exitscript (or /exitscript in chat) to remove NPC Admin.]=] },
 	}
 	local List = new("ScrollingFrame", { Name = "List", BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarImageColor3 = S3, ScrollBarThickness = 8, Size = UDim2.new(1, 0, 1, 0),
 		BottomImage = "rbxasset://textures/ui/Scroll/scroll-middle.png", MidImage = "rbxasset://textures/ui/Scroll/scroll-middle.png", TopImage = "rbxasset://textures/ui/Scroll/scroll-middle.png",
@@ -5342,7 +5489,7 @@ do
 		for npc, b in rowsN do
 			local hum = getHum(npc)
 			local d = distTo(npc)
-			b.Text = string.format(" %s  [%s]  %s hp  %s st", npc.Name, hum and hum.RigType.Name or (npc:IsA("BasePart") and "Part" or "Model"),
+			b.Text = string.format(" %s  [%s]  %s hp  %s st", npc.Name, (NPCs[npc] and NPCs[npc].part) and "Part" or (hum and hum.RigType.Name or "?"),
 				hum and string.format("%.0f", hum.Health) or "?", d == math.huge and "?" or string.format("%.0f", d))
 			b.TextColor3 = (hum and hum.Health <= 0) and Color3.fromRGB(235, 105, 105) or WHITE
 			b.BackgroundTransparency = Selected[npc] and 0 or 1
@@ -5360,8 +5507,8 @@ do
 	end
 	function UI.refreshList() if alive then syncRows() end end
 	function UI.search(t) search.Text = t end
-	flatButton("Refresh", 0, 1 / 3, 30, function() task.spawn(function() scan(); task.wait(0.3); syncRows(); UI.log(countNPCs() .. " NPC(s) detected.", "info") end) end)
-	flatButton("Select All", 1 / 3, 1 / 3, 30, function() for m in NPCs do setSelected(m, true) end end)
+	flatButton("Refresh", 0, 1 / 3, 30, function() task.spawn(function() scan(); task.wait(0.3); syncRows(); UI.log(countNPCs() .. " NPC(s) and " .. countParts() .. " unanchored part(s) detected.", "info") end) end)
+	flatButton("Select All", 1 / 3, 1 / 3, 30, function() for m, info in NPCs do if not info.part then setSelected(m, true) end end end)
 	flatButton("Deselect All", 2 / 3, 1 / 3, 30, function() for m in Selected do setSelected(m, false) end end)
 	track(search:GetPropertyChangedSignal("Text"):Connect(updateRows))
 	track(npcEvent.Event:Connect(syncRows))
